@@ -24,6 +24,7 @@
 #define ROAM_WEAK_RSSI (-70)     // weaker than this counts as a weak reading
 #define ROAM_WEAK_COUNT 2        // weak readings in a row before a background scan
 #define ROAM_MIN_GAIN_DB 8       // switch only to an AP at least this much stronger
+#define ROAM_MAX_BACKOFF_CHECKS 30  // at most one fruitless scan per 15 minutes
 
 WifiStation::WifiStation() {
     // Create the event group
@@ -532,6 +533,8 @@ void WifiStation::IpEventHandler(void* arg, esp_event_base_t event_base, int32_t
     this_->scan_current_interval_microseconds_ = this_->scan_min_interval_microseconds_;
 
     this_->weak_rssi_count_ = 0;
+    this_->roam_skip_checks_ = 0;
+    this_->roam_backoff_checks_ = 0;
     esp_timer_stop(this_->roam_timer_);
     esp_timer_start_periodic(this_->roam_timer_, ROAM_CHECK_S * 1000000ULL);
 }
@@ -552,6 +555,12 @@ void WifiStation::CheckRoam() {
     int rssi = GetRssi();
     if (rssi == 0 || rssi > ROAM_WEAK_RSSI) {
         weak_rssi_count_ = 0;
+        roam_skip_checks_ = 0;
+        roam_backoff_checks_ = 0;
+        return;
+    }
+    if (roam_skip_checks_ > 0) {
+        roam_skip_checks_--;  // a recent scan found nothing better; scanning glitches audio
         return;
     }
     if (++weak_rssi_count_ < ROAM_WEAK_COUNT) {
@@ -615,7 +624,10 @@ void WifiStation::HandleRoamScanResult() {
         esp_wifi_disconnect();
         return;
     }
-    ESP_LOGI(TAG, "No stronger AP for %s (current %d dBm, best other %d dBm)", ssid_.c_str(), current.rssi,
-             best ? best->rssi : 0);
+    // Back off: 2, 4, 8, ... checks (1, 2, 4 min ...) up to ROAM_MAX_BACKOFF_CHECKS
+    roam_backoff_checks_ = roam_backoff_checks_ == 0 ? 2 : std::min(roam_backoff_checks_ * 2, ROAM_MAX_BACKOFF_CHECKS);
+    roam_skip_checks_ = roam_backoff_checks_;
+    ESP_LOGI(TAG, "No stronger AP for %s (current %d dBm, best other %d dBm), next scan in %d s", ssid_.c_str(),
+             current.rssi, best ? best->rssi : 0, roam_skip_checks_ * ROAM_CHECK_S);
     free(ap_records);
 }

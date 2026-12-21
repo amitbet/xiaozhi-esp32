@@ -239,7 +239,7 @@ and wired in with `override_path` in `main/idf_component.yml`. `managed_componen
 |---|---|
 | Always scan every channel; the saved-channel fast path is off | `vendor/esp-wifi-connect/wifi_station.cc`, `StartScan()` |
 | Pin the BSSID chosen from our signal-sorted scan (upstream let a fast scan join the first same-SSID AP on the channel) | `StartConnect()` |
-| Roam timer: every 30 s while connected; two readings weaker than -70 dBm start a background scan; switch to a same-SSID AP at least 8 dB stronger (`ROAM_*` defines) | `CheckRoam()`, `HandleRoamScanResult()`, the `roam_pending_` branch in `WIFI_EVENT_STA_DISCONNECTED` |
+| Roam timer: every 30 s while connected; two readings weaker than -70 dBm start a background scan; switch to a same-SSID AP at least 8 dB stronger (`ROAM_*` defines); a scan that finds nothing better backs off (1, 2, 4 … up to 15 min) because scanning off-channel glitches call audio | `CheckRoam()`, `HandleRoamScanResult()`, the `roam_pending_` branch in `WIFI_EVENT_STA_DISCONNECTED` |
 | `WifiStation::Rescan()` / `WifiManager::Rescan()`: disconnect and scan all channels | `wifi_station.cc`, `wifi_manager.cc` |
 | Hub-silence watchdog (`CONFIG_ENABLE_INTERCOM`): the hub probes every 15 s, so 90 s with nothing from it while Wi-Fi looks connected calls `Rescan()`; backs off 90 s → 3 → 6 → 12 → 15 min while the hub stays silent, resets when it is heard again; skipped while upgrading/activating/configuring | `Application::CheckHubSilence()` (`main/application.cc`, called every 5 clock ticks), `Protocol::last_incoming_time()` |
 

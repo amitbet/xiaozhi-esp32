@@ -103,6 +103,8 @@ private:
     // is clearly stronger.
     esp_timer_handle_t roam_timer_ = nullptr;
     int weak_rssi_count_ = 0;
+    int roam_skip_checks_ = 0;     // checks left before the next background scan
+    int roam_backoff_checks_ = 0;  // grows after scans that found nothing better
     std::atomic<bool> roam_scan_{false};      // the running scan is a background roam scan
     std::atomic<bool> roam_pending_{false};   // we disconnected on purpose to switch AP
     std::atomic<bool> rescan_pending_{false}; // we disconnected on purpose to scan again
