@@ -19,6 +19,12 @@
 #define WIFI_EVENT_SCAN_DONE_BIT BIT2
 #define MAX_RECONNECT_COUNT 5
 
+// Fork (roaming): see FORK_NOTES.md item 14.
+#define ROAM_CHECK_S 30          // how often to read the signal while connected
+#define ROAM_WEAK_RSSI (-70)     // weaker than this counts as a weak reading
+#define ROAM_WEAK_COUNT 2        // weak readings in a row before a background scan
+#define ROAM_MIN_GAIN_DB 8       // switch only to an AP at least this much stronger
+
 WifiStation::WifiStation() {
     // Create the event group
     event_group_ = xEventGroupCreate();
@@ -74,6 +80,15 @@ void WifiStation::Stop() {
         esp_timer_delete(timer_handle_);
         timer_handle_ = nullptr;
     }
+
+    if (roam_timer_ != nullptr) {
+        esp_timer_stop(roam_timer_);
+        esp_timer_delete(roam_timer_);
+        roam_timer_ = nullptr;
+    }
+    roam_scan_ = false;
+    roam_pending_ = false;
+    rescan_pending_ = false;
 
     // Now safe to stop scan, disconnect and stop WiFi (no event callbacks will fire)
     esp_wifi_scan_stop();
@@ -166,6 +181,17 @@ void WifiStation::Start() {
         .skip_unhandled_events = false
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_handle_));
+
+    esp_timer_create_args_t roam_args = {
+        .callback = [](void* arg) {
+            static_cast<WifiStation*>(arg)->CheckRoam();
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "WiFiRoamTimer",
+        .skip_unhandled_events = true
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&roam_args, &roam_timer_));
 }
 
 bool WifiStation::WaitForConnected(int timeout_ms) {
@@ -178,9 +204,10 @@ bool WifiStation::WaitForConnected(int timeout_ms) {
 
 void WifiStation::StartScan() {
     std::vector<uint8_t> channels;
-    if (use_saved_channels_scan_) {
-        channels = SsidManager::GetInstance().GetSavedChannels();
-    }
+    // Fork (roaming): always scan every channel. A saved-channel scan connects to
+    // whatever answers on the last channel, even a distant AP behind a concrete
+    // floor, while a closer same-SSID AP on another channel is never seen.
+    (void)use_saved_channels_scan_;
 
     if (channels.empty()) {
         last_scan_used_saved_channels_ = false;
@@ -225,6 +252,11 @@ void WifiStation::StartScan() {
 }
 
 void WifiStation::HandleScanResult() {
+    if (roam_scan_) {
+        roam_scan_ = false;
+        HandleRoamScanResult();
+        return;
+    }
     uint16_t ap_num = 0;
     esp_wifi_scan_get_ap_num(&ap_num);
     wifi_ap_record_t *ap_records = (wifi_ap_record_t *)malloc(ap_num * sizeof(wifi_ap_record_t));
@@ -306,7 +338,11 @@ void WifiStation::StartConnect() {
         wifi_config.sta.channel = ap_record.channel;
     }
 
-    if (remember_bssid_) {
+    static const uint8_t kNoBssid[6] = {0};
+    bool have_bssid = memcmp(ap_record.bssid, kNoBssid, 6) != 0;
+    if (remember_bssid_ || have_bssid) {
+        // Fork (roaming): our scan is sorted by signal, so pin the AP we chose;
+        // otherwise a fast scan joins the first same-SSID AP on that channel.
         // Explicit opt-in: pin to this exact AP (BSSID + channel) for the fastest
         // reconnect. This intentionally disables roaming between same-SSID APs.
         memcpy(wifi_config.sta.bssid, ap_record.bssid, 6);
@@ -427,6 +463,28 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
             this_->on_disconnected_(event->reason);
         }
         
+        esp_timer_stop(this_->roam_timer_);
+        this_->weak_rssi_count_ = 0;
+        if (this_->roam_scan_) {
+            esp_wifi_scan_stop();
+            this_->roam_scan_ = false;
+        }
+        if (this_->roam_pending_) {
+            // We left on purpose; join the AP the roam scan picked.
+            this_->roam_pending_ = false;
+            if (!this_->connect_queue_.empty()) {
+                this_->StartConnect();
+                return;
+            }
+        }
+        if (this_->rescan_pending_) {
+            this_->rescan_pending_ = false;
+            this_->connect_queue_.clear();
+            ESP_LOGI(TAG, "Rescanning all channels");
+            this_->StartScan();
+            return;
+        }
+
         if (this_->reconnect_count_ < MAX_RECONNECT_COUNT) {
             esp_wifi_connect();
             this_->reconnect_count_++;
@@ -472,4 +530,92 @@ void WifiStation::IpEventHandler(void* arg, esp_event_base_t event_base, int32_t
 
     // Reset scan interval to minimum for fast reconnect if disconnected later
     this_->scan_current_interval_microseconds_ = this_->scan_min_interval_microseconds_;
+
+    this_->weak_rssi_count_ = 0;
+    esp_timer_stop(this_->roam_timer_);
+    esp_timer_start_periodic(this_->roam_timer_, ROAM_CHECK_S * 1000000ULL);
+}
+
+void WifiStation::Rescan() {
+    if (!IsConnected()) {
+        return;  // not connected: the normal scan/retry loop is already running
+    }
+    ESP_LOGW(TAG, "Rescan requested: leaving %s to scan all channels", ssid_.c_str());
+    rescan_pending_ = true;
+    esp_wifi_disconnect();
+}
+
+void WifiStation::CheckRoam() {
+    if (!IsConnected() || roam_scan_ || roam_pending_ || rescan_pending_) {
+        return;
+    }
+    int rssi = GetRssi();
+    if (rssi == 0 || rssi > ROAM_WEAK_RSSI) {
+        weak_rssi_count_ = 0;
+        return;
+    }
+    if (++weak_rssi_count_ < ROAM_WEAK_COUNT) {
+        return;
+    }
+    weak_rssi_count_ = 0;
+    ESP_LOGI(TAG, "Weak signal (%d dBm), scanning for a better AP", rssi);
+    roam_scan_ = true;
+    if (esp_wifi_scan_start(nullptr, false) != ESP_OK) {
+        roam_scan_ = false;
+    }
+}
+
+void WifiStation::HandleRoamScanResult() {
+    wifi_ap_record_t current;
+    if (!IsConnected() || esp_wifi_sta_get_ap_info(&current) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    uint16_t ap_num = 0;
+    esp_wifi_scan_get_ap_num(&ap_num);
+    if (ap_num == 0) {
+        return;
+    }
+    auto* ap_records = (wifi_ap_record_t*)malloc(ap_num * sizeof(wifi_ap_record_t));
+    if (ap_records == nullptr) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    esp_wifi_scan_get_ap_records(&ap_num, ap_records);
+
+    const wifi_ap_record_t* best = nullptr;
+    for (int i = 0; i < ap_num; i++) {
+        const auto& r = ap_records[i];
+        if (strcmp((const char*)r.ssid, ssid_.c_str()) != 0 || memcmp(r.bssid, current.bssid, 6) == 0) {
+            continue;
+        }
+        if (best == nullptr || r.rssi > best->rssi) {
+            best = &r;
+        }
+    }
+
+    if (best != nullptr && best->rssi >= current.rssi + ROAM_MIN_GAIN_DB) {
+        ESP_LOGW(TAG, "Roaming: %02x:%02x:%02x:%02x:%02x:%02x (%d dBm) -> %02x:%02x:%02x:%02x:%02x:%02x ch %d (%d dBm)",
+                 current.bssid[0], current.bssid[1], current.bssid[2], current.bssid[3], current.bssid[4], current.bssid[5],
+                 current.rssi,
+                 best->bssid[0], best->bssid[1], best->bssid[2], best->bssid[3], best->bssid[4], best->bssid[5],
+                 best->primary, best->rssi);
+        WifiApRecord record = {
+            .ssid = ssid_,
+            .password = password_,
+            .channel = best->primary,
+            .authmode = best->authmode,
+            .bssid = {0}
+        };
+        memcpy(record.bssid, best->bssid, 6);
+        connect_queue_.clear();
+        connect_queue_.push_back(record);
+        roam_pending_ = true;
+        free(ap_records);
+        esp_wifi_disconnect();
+        return;
+    }
+    ESP_LOGI(TAG, "No stronger AP for %s (current %d dBm, best other %d dBm)", ssid_.c_str(), current.rssi,
+             best ? best->rssi : 0);
+    free(ap_records);
 }

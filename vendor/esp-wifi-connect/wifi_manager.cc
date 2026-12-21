@@ -307,6 +307,14 @@ void WifiManager::SetPowerSaveLevel(WifiPowerSaveLevel level) {
     station_->SetPowerSaveLevel(level);
 }
 
+void WifiManager::Rescan() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!station_active_ || !station_) {
+        return;
+    }
+    station_->Rescan();
+}
+
 // ==================== Event ====================
 
 void WifiManager::SetEventCallback(std::function<void(WifiEvent, const std::string&)> callback) {

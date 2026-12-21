@@ -102,6 +102,9 @@ public:
     
     void SetPowerSaveLevel(WifiPowerSaveLevel level);
 
+    // Fork (roaming): leave the current AP and scan every channel again
+    void Rescan();
+
     // ==================== Event ====================
     
     void SetEventCallback(std::function<void(WifiEvent, const std::string&)> callback);

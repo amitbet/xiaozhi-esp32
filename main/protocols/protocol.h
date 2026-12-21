@@ -47,6 +47,8 @@ public:
     inline int server_sample_rate() const { return server_sample_rate_; }
     inline int server_frame_duration() const { return server_frame_duration_; }
     inline const std::string& session_id() const { return session_id_; }
+    // Fork (Wi-Fi watchdog): when the server last sent anything
+    inline std::chrono::steady_clock::time_point last_incoming_time() const { return last_incoming_time_; }
 
     void OnIncomingAudio(std::function<void(std::unique_ptr<AudioStreamPacket> packet)> callback);
     void OnIncomingJson(std::function<void(const cJSON* root)> callback);

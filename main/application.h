@@ -175,6 +175,11 @@ private:
     bool notify_light_ = false;        // a notify asked for an LED colour (shown while it plays)
     uint8_t notify_light_rgb_[3] = {};
     int notify_light_ticks_ = 0;       // seconds the colour stays after the audio ends ("led_s")
+    // Wi-Fi watchdog: the hub probes every 15 s, so a long silence while Wi-Fi
+    // looks connected means the link carries no traffic; scan for another AP.
+    std::chrono::steady_clock::time_point hub_watch_since_{};
+    int hub_silence_limit_s_ = 90;
+    void CheckHubSilence();
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

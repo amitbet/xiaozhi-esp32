@@ -11,6 +11,9 @@
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+#if CONFIG_ENABLE_INTERCOM
+#include "wifi_manager.h"
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -304,6 +307,9 @@ void Application::Run() {
             if (notify_light_ticks_ > 0 && --notify_light_ticks_ == 0) {
                 Board::GetInstance().GetLed()->OnStateChanged();
             }
+            if (clock_ticks_ % 5 == 0) {
+                CheckHubSilence();
+            }
 #endif
 
             // Print debug info every 10 seconds
@@ -316,8 +322,36 @@ void Application::Run() {
     }
 }
 
+#if CONFIG_ENABLE_INTERCOM
+void Application::CheckHubSilence() {
+    auto& wifi = WifiManager::GetInstance();
+    auto state = GetDeviceState();
+    if (!protocol_ || !wifi.IsConnected() || state == kDeviceStateUpgrading ||
+        state == kDeviceStateWifiConfiguring || state == kDeviceStateActivating) {
+        return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    auto last = std::max(protocol_->last_incoming_time(), hub_watch_since_);
+    if (protocol_->last_incoming_time() > hub_watch_since_ && hub_silence_limit_s_ != 90) {
+        hub_silence_limit_s_ = 90;  // the hub was heard again after a rescan
+    }
+    auto silent_s = std::chrono::duration_cast<std::chrono::seconds>(now - last).count();
+    if (silent_s < hub_silence_limit_s_) {
+        return;
+    }
+    ESP_LOGW(TAG, "Nothing from the hub for %d s (Wi-Fi %d dBm), rescanning Wi-Fi", (int)silent_s, wifi.GetRssi());
+    hub_watch_since_ = now;
+    // Back off in case the hub itself is down: 90 s, 3, 6, 12, then every 15 minutes
+    hub_silence_limit_s_ = std::min(hub_silence_limit_s_ * 2, 900);
+    wifi.Rescan();
+}
+#endif
+
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+#if CONFIG_ENABLE_INTERCOM
+    hub_watch_since_ = std::chrono::steady_clock::now();
+#endif
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {

@@ -225,6 +225,28 @@ notify. Intercom builds give them `{default, low, low}`, the pink they showed be
 - `docs/intercom.md`: the intercom protocol, transport requirements, and items 3–4.
 - `FORK_NOTES.md`: this file.
 
+## 14. Wi-Fi: pick the strongest AP and roam (vendored `78/esp-wifi-connect`)
+
+The house has two APs with the same `be-iot` SSID on different channels, one per floor (concrete between them).
+Upstream scans only the last-used channel at boot and never changes AP once connected, so a speaker could sit on
+the far AP with a link that stays associated but drops most packets (the hub saw it go online/offline every few
+minutes while the AP never logged a disconnect).
+
+`78/esp-wifi-connect` is vendored at `vendor/esp-wifi-connect` (copied unchanged from 3.3.x in its own commit)
+and wired in with `override_path` in `main/idf_component.yml`. `managed_components/` stays gitignored.
+
+| What | Where |
+|---|---|
+| Always scan every channel; the saved-channel fast path is off | `vendor/esp-wifi-connect/wifi_station.cc`, `StartScan()` |
+| Pin the BSSID chosen from our signal-sorted scan (upstream let a fast scan join the first same-SSID AP on the channel) | `StartConnect()` |
+| Roam timer: every 30 s while connected; two readings weaker than -70 dBm start a background scan; switch to a same-SSID AP at least 8 dB stronger (`ROAM_*` defines) | `CheckRoam()`, `HandleRoamScanResult()`, the `roam_pending_` branch in `WIFI_EVENT_STA_DISCONNECTED` |
+| `WifiStation::Rescan()` / `WifiManager::Rescan()`: disconnect and scan all channels | `wifi_station.cc`, `wifi_manager.cc` |
+| Hub-silence watchdog (`CONFIG_ENABLE_INTERCOM`): the hub probes every 15 s, so 90 s with nothing from it while Wi-Fi looks connected calls `Rescan()`; backs off 90 s → 3 → 6 → 12 → 15 min while the hub stays silent, resets when it is heard again; skipped while upgrading/activating/configuring | `Application::CheckHubSilence()` (`main/application.cc`, called every 5 clock ticks), `Protocol::last_incoming_time()` |
+
+Merge notes: when upstream bumps `78/esp-wifi-connect`, diff the new release against the vendored copy's first
+commit, take upstream's changes and re-apply the `Fork (roaming)` blocks (search for that string). 802.11k/v
+(`CONFIG_ESP_WIFI_11KV_SUPPORT`) is left off: the pinned BSSID and our own roaming cover it.
+
 ## Checks after a merge
 
 1. Build the variant (the ESP-IDF `release-v6.1` image currently fails on the `78__uart-uhci` component;

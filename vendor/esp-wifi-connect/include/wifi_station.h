@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
 
 #include <esp_event.h>
 #include <esp_timer.h>
@@ -64,6 +65,11 @@ public:
     // giving up and trying the next-best BSSID.
     void SetFailureRetryCnt(uint8_t cnt) { failure_retry_cnt_ = cnt; }
 
+    // Fork (roaming): drop the current AP and scan every channel again, so the
+    // strongest same-SSID AP is picked. For a link that stays associated but
+    // stops carrying traffic (the caller notices, e.g. the server went silent).
+    void Rescan();
+
 private:
     EventGroupHandle_t event_group_;
     esp_timer_handle_t timer_handle_ = nullptr;
@@ -91,6 +97,17 @@ private:
     bool was_connected_ = false;  // Track if we were connected before disconnection
     bool use_saved_channels_scan_ = true;       // First scan uses saved channels when known
     bool last_scan_used_saved_channels_ = false;
+
+    // Fork (roaming): while connected, check the signal every ROAM_CHECK_S; after
+    // two weak readings scan in the background and move to a same-SSID AP that
+    // is clearly stronger.
+    esp_timer_handle_t roam_timer_ = nullptr;
+    int weak_rssi_count_ = 0;
+    std::atomic<bool> roam_scan_{false};      // the running scan is a background roam scan
+    std::atomic<bool> roam_pending_{false};   // we disconnected on purpose to switch AP
+    std::atomic<bool> rescan_pending_{false}; // we disconnected on purpose to scan again
+    void CheckRoam();
+    void HandleRoamScanResult();
 
     void StartScan();
     void HandleScanResult();
